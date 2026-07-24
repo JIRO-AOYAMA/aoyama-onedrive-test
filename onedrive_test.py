@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import html
 import mimetypes
+import threading
 import time
 from datetime import datetime
 from typing import Any
@@ -18,6 +19,7 @@ GRAPH_BASE = "https://graph.microsoft.com/v1.0"
 SCOPES = ["User.Read", "Files.ReadWrite"]
 TEST_FOLDER = "取引先カルテ_テスト"
 REQUEST_TIMEOUT = 60
+AUTH_FLOW_TTL_SECONDS = 15 * 60
 
 
 st.set_page_config(page_title=APP_TITLE, page_icon="☁️", layout="centered")
@@ -74,19 +76,56 @@ def get_msal_app(client_id: str, client_secret: str) -> msal.ConfidentialClientA
     )
 
 
-def get_pending_auth_flows() -> dict[str, dict[str, Any]]:
-    """認証フローをブラウザセッションごとに分離して保持する。"""
-    flows = st.session_state.get("onedrive_pending_auth_flows")
-    if not isinstance(flows, dict):
-        flows = {}
-        st.session_state["onedrive_pending_auth_flows"] = flows
-    return flows
+@st.cache_resource(show_spinner=False)
+def get_pending_auth_flow_store() -> dict[str, Any]:
+    """Microsoftから戻るまでの認証フローだけをプロセス内で一時保持する。
+
+    StreamlitのSession Stateは外部サイトへ移動すると失われるため、
+    トークンではなく未完了の認証フローだけを、ランダムなstateを鍵にして保持する。
+    """
+    return {
+        "lock": threading.RLock(),
+        "flows": {},
+    }
+
+
+def cleanup_pending_auth_flows(store: dict[str, Any]) -> None:
+    """期限切れの未完了認証フローを削除する。"""
+    now = time.time()
+    flows = store["flows"]
+    expired = [
+        state
+        for state, entry in flows.items()
+        if now - float(entry.get("created_at", 0)) > AUTH_FLOW_TTL_SECONDS
+    ]
+    for state in expired:
+        flows.pop(state, None)
+
+
+def save_pending_auth_flow(state: str, flow: dict[str, Any]) -> None:
+    store = get_pending_auth_flow_store()
+    with store["lock"]:
+        cleanup_pending_auth_flows(store)
+        store["flows"][state] = {
+            "created_at": time.time(),
+            "flow": flow,
+        }
+
+
+def pop_pending_auth_flow(state: str) -> dict[str, Any] | None:
+    store = get_pending_auth_flow_store()
+    with store["lock"]:
+        cleanup_pending_auth_flows(store)
+        entry = store["flows"].pop(state, None)
+    if not isinstance(entry, dict):
+        return None
+    flow = entry.get("flow")
+    return flow if isinstance(flow, dict) else None
 
 
 def clear_auth_state() -> None:
-    """現在のブラウザセッションの認証情報だけを消す。"""
+    """現在のブラウザセッションのトークン情報だけを消す。"""
     st.session_state.pop("onedrive_token_cache", None)
-    st.session_state.pop("onedrive_pending_auth_flows", None)
 
 
 def get_query_params() -> dict[str, str]:
@@ -114,7 +153,7 @@ def start_sign_in(
     flow = app.initiate_auth_code_flow(SCOPES, redirect_uri=redirect_uri)
     if "auth_uri" not in flow or "state" not in flow:
         raise RuntimeError("MicrosoftのログインURLを作成できませんでした。")
-    get_pending_auth_flows()[str(flow["state"])] = flow
+    save_pending_auth_flow(str(flow["state"]), flow)
     return str(flow["auth_uri"])
 
 
@@ -131,11 +170,11 @@ def finish_sign_in_if_needed(
         raise RuntimeError(f"Microsoftへのサインインが完了しませんでした：{description}")
 
     state = params.get("state", "")
-    flow = get_pending_auth_flows().pop(state, None)
+    flow = pop_pending_auth_flow(state)
     if not flow:
         clear_query_params()
         raise RuntimeError(
-            "認証の一時情報が見つかりません。アプリを再起動せず、もう一度サインインしてください。"
+            "認証の一時情報が見つかりません。ログイン開始から15分以上経過した可能性があります。もう一度サインインしてください。"
         )
 
     result = app.acquire_token_by_auth_code_flow(flow, params)
