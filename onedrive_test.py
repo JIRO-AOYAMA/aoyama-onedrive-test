@@ -55,22 +55,38 @@ def read_onedrive_settings() -> tuple[str, str, str]:
     return client_id, client_secret, redirect_uri
 
 
-@st.cache_resource(show_spinner=False)
+def get_token_cache() -> msal.SerializableTokenCache:
+    """認証情報をブラウザセッションごとに分離して保持する。"""
+    cache = st.session_state.get("onedrive_token_cache")
+    if not isinstance(cache, msal.SerializableTokenCache):
+        cache = msal.SerializableTokenCache()
+        st.session_state["onedrive_token_cache"] = cache
+    return cache
+
+
 def get_msal_app(client_id: str, client_secret: str) -> msal.ConfidentialClientApplication:
-    """プロセス内でMSALのトークンキャッシュを保持する。"""
-    token_cache = msal.SerializableTokenCache()
+    """現在のブラウザセッション専用のMSALアプリを作る。"""
     return msal.ConfidentialClientApplication(
         client_id=client_id,
         authority=AUTHORITY,
         client_credential=client_secret,
-        token_cache=token_cache,
+        token_cache=get_token_cache(),
     )
 
 
-@st.cache_resource(show_spinner=False)
 def get_pending_auth_flows() -> dict[str, dict[str, Any]]:
-    """外部ログインから戻った際に認証フローを復元する一時保存。"""
-    return {}
+    """認証フローをブラウザセッションごとに分離して保持する。"""
+    flows = st.session_state.get("onedrive_pending_auth_flows")
+    if not isinstance(flows, dict):
+        flows = {}
+        st.session_state["onedrive_pending_auth_flows"] = flows
+    return flows
+
+
+def clear_auth_state() -> None:
+    """現在のブラウザセッションの認証情報だけを消す。"""
+    st.session_state.pop("onedrive_token_cache", None)
+    st.session_state.pop("onedrive_pending_auth_flows", None)
 
 
 def get_query_params() -> dict[str, str]:
@@ -355,8 +371,7 @@ def main() -> None:
     except Exception as exc:
         st.error(str(exc))
         if st.button("認証情報を消してやり直す", use_container_width=True):
-            get_msal_app.clear()
-            get_pending_auth_flows().clear()
+            clear_auth_state()
             st.rerun()
         st.stop()
 
@@ -495,8 +510,7 @@ def main() -> None:
 
     st.markdown("---")
     if st.button("このPC上の認証情報を消す", use_container_width=True):
-        get_msal_app.clear()
-        get_pending_auth_flows().clear()
+        clear_auth_state()
         st.session_state.clear()
         clear_query_params()
         st.rerun()
